@@ -23,7 +23,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.SocketChannel;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -36,6 +39,8 @@ import java.util.logging.Logger;
 import com.sleepycat.je.EnvironmentFailureException;
 import com.sleepycat.je.config.DurationConfigParam;
 import com.sleepycat.je.dbi.DbConfigManager;
+import com.sleepycat.je.rep.elections.Acceptor;
+import com.sleepycat.je.rep.elections.Protocol;
 import com.sleepycat.je.rep.elections.Utils;
 import com.sleepycat.je.rep.impl.node.NameIdPair;
 import com.sleepycat.je.rep.net.DataChannel;
@@ -44,6 +49,7 @@ import com.sleepycat.je.rep.net.DataChannelFactory.ConnectOptions;
 import com.sleepycat.je.rep.utilint.ReplicationFormatter;
 import com.sleepycat.je.rep.utilint.ServiceDispatcher;
 import com.sleepycat.je.rep.utilint.ServiceDispatcher.ServiceConnectFailedException;
+import com.sleepycat.je.rep.utilint.net.SimpleDataChannel;
 import com.sleepycat.je.utilint.LoggerUtils;
 import com.sleepycat.je.utilint.TestHook;
 
@@ -1046,6 +1052,7 @@ public abstract class TextProtocol {
                         setReuseAddr(true).
                         setBindAnyLocalAddr(repImpl == null || repImpl.getConfigManager().getBoolean(BIND_INADDR_ANY)));
 
+                dataChannel = withAcceptorReadTimeout(dataChannel);
                 ServiceDispatcher.doServiceHandshake(dataChannel,
                                                      serviceName);
 
@@ -1108,6 +1115,37 @@ public abstract class TextProtocol {
             } finally {
                 Utils.cleanup(logger, repImpl, formatter, dataChannel, in, out);
             }
+        }
+
+        /*
+         * SocketChannel.read ignores the SO_TIMEOUT set by RepUtils. Both
+         * the service handshake and the response use read(ByteBuffer), so
+         * adapt those reads to the socket input stream before the handshake.
+         * Never bypass SSL or a custom channel's framing. The exchange owns
+         * this one socket and closes it in the usual finally block.
+         */
+        private DataChannel withAcceptorReadTimeout(DataChannel channel)
+            throws IOException {
+
+            if (!(TextProtocol.this instanceof Protocol) ||
+                !Acceptor.SERVICE_NAME.equals(serviceName) ||
+                channel.getClass() != SimpleDataChannel.class ||
+                !channel.isBlocking()) {
+                return channel;
+            }
+
+            final SocketChannel socket = channel.getSocketChannel();
+            if (socket.socket().getSoTimeout() == 0) {
+                return channel;
+            }
+            final ReadableByteChannel input =
+                Channels.newChannel(socket.socket().getInputStream());
+            return new SimpleDataChannel(socket) {
+                @Override
+                public int read(ByteBuffer dst) throws IOException {
+                    return input.read(dst);
+                }
+            };
         }
 
         public void setResponseMessage(ResponseMessage responseMessage) {
